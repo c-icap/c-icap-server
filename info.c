@@ -145,7 +145,13 @@ int info_init_service(ci_service_xdata_t * srv_xdata,
                       struct ci_server_conf *server_conf)
 {
     ci_service_set_xopts(srv_xdata,  CI_XAUTHENTICATEDUSER|CI_XAUTHENTICATEDGROUPS);
-    InfoSharedMemId = ci_server_shared_memblob_register("InfoSharedData", sizeof(struct info_time_stats));
+    if (InfoSharedMemId < 0) {
+        InfoSharedMemId = ci_server_shared_memblob_register("InfoSharedData", sizeof(struct info_time_stats));
+        if (InfoSharedMemId < 0) {
+            ci_debug_printf(1, "Cannot register shared memory for time statistics\n");
+            return CI_ERROR;
+        }
+    }
     ci_command_register_action("info::mon_start", CI_CMD_MONITOR_START, NULL,
                                info_monitor_init_cmd);
     ci_command_register_action("info::monitor_periodic", CI_CMD_MONITOR_ONDEMAND, NULL,
@@ -326,6 +332,9 @@ void fill_queue_statistics(struct childs_queue *q, struct info_req_data *info_da
     if (!q->childs)
         return;
 
+    if (!ci_proc_mutex_lock(&q->queue_mtx))
+        return;
+
     /*Merge childs data*/
     for (i = 0; i < q->size; i++) {
         if (q->childs[i].pid == 0)
@@ -365,6 +374,7 @@ void fill_queue_statistics(struct childs_queue *q, struct info_req_data *info_da
     info_data->crashed_childs = srv_stats->crashed_childs;
     time(&info_data->time);
     ci_to_strntime(info_data->time_str, sizeof(info_data->time_str), &info_data->time);
+    ci_proc_mutex_unlock(&q->queue_mtx);
 }
 
 struct stats_tmpl {
@@ -481,20 +491,23 @@ static int print_subgroup_stat_row_csv(struct subgroups_data *subgroups_data, co
     int sz, i;
     if (ci_vector_size(subgroups_data->labels) == 0) {
         sz = snprintf(buf, sizeof(buf), "\"%s\"", subgroups_data->name);
-        _CI_ASSERT(sz < sizeof(buf));
+        if (sz >= sizeof(buf))
+            sz = sizeof(buf) - 1;
         ci_membuf_write(subgroups_data->body, buf, sz, 0);
         const char *label;
         for (i = 0; (label = ci_array_name(subgroups_data->current_row, i)) != NULL; i++) {
             ci_str_vector_add(subgroups_data->labels, label);
             sz = snprintf(buf, sizeof(buf), "\"%s\"", label);
-            _CI_ASSERT(sz < sizeof(buf));
+            if (sz >= sizeof(buf))
+                sz = sizeof(buf) - 1;
             ci_membuf_write(subgroups_data->body, buf, sz, 0);
         }
         ci_membuf_write(subgroups_data->body, "\n", 1, 0);
     }
 
     sz = snprintf(buf, sizeof(buf), "\"%s\"", row_name);
-    _CI_ASSERT(sz < sizeof(buf));
+    if (sz >= sizeof(buf))
+        sz = sizeof(buf) - 1;
     ci_membuf_write(subgroups_data->body, buf, sz, 0);
     for (i = 0; i < ci_vector_size(subgroups_data->labels); i++) {
         const char *val = "";
@@ -502,7 +515,8 @@ static int print_subgroup_stat_row_csv(struct subgroups_data *subgroups_data, co
         if (item)
             val = ci_str_array_search(subgroups_data->current_row, item);
         sz = snprintf(buf, sizeof(buf), ",%s", val);
-        _CI_ASSERT(sz < sizeof(buf));
+        if (sz >= sizeof(buf))
+            sz = sizeof(buf) - 1;
         ci_membuf_write(subgroups_data->body, buf, sz, 0);
     }
     ci_membuf_write(subgroups_data->body, "\n", 1, 0);
@@ -532,21 +546,23 @@ static int print_subgroup_stat_row(void *data, const char *grp_name, int group_i
     if (ci_vector_size(subgroups_data->labels) == 0) {
         const char *label;
         sz = snprintf(buf, sizeof(buf), tmpl->table_header, subgroups_data->name);
-        assert(sz < sizeof(buf));
+        if (sz >= sizeof(buf))
+            sz = sizeof(buf) - 1;
         ci_membuf_write(subgroups_data->body, tmpl->table_row_start, strlen(tmpl->table_row_start), 0);
         ci_membuf_write(subgroups_data->body, buf, sz, 0);
         for (i = 0; (label = ci_array_name(subgroups_data->current_row, i)) != NULL; i++) {
             ci_str_vector_add(subgroups_data->labels, label);
             sz = snprintf(buf, sizeof(buf), tmpl->table_header, label);
-            if (sz > sizeof(buf))
-                sz = sizeof(buf);
+            if (sz >= sizeof(buf))
+                sz = sizeof(buf) - 1;
             ci_membuf_write(subgroups_data->body, tmpl->table_col_sep, strlen(tmpl->table_col_sep), 0);
             ci_membuf_write(subgroups_data->body, buf, sz, 0);
         }
         ci_membuf_write(subgroups_data->body, tmpl->table_row_end, strlen(tmpl->table_row_end), 0);
     }
     sz = snprintf(buf, sizeof(buf), tmpl->table_header, grp_name);
-    assert(sz < sizeof(buf));
+    if (sz >= sizeof(buf))
+        sz = sizeof(buf) - 1;
     ci_membuf_write(subgroups_data->body, tmpl->table_row_start, strlen(tmpl->table_row_start), 0);
     ci_membuf_write(subgroups_data->body, buf, sz, 0);
     for (i = 0; i < ci_vector_size(subgroups_data->labels); i++) {
@@ -555,8 +571,8 @@ static int print_subgroup_stat_row(void *data, const char *grp_name, int group_i
         if (item)
             val = ci_str_array_search(subgroups_data->current_row, item);
         sz = snprintf(buf, sizeof(buf), tmpl->table_item, val);
-        if (sz > sizeof(buf))
-            sz = sizeof(buf);
+        if (sz >= sizeof(buf))
+            sz = sizeof(buf) - 1;
         ci_membuf_write(subgroups_data->body, tmpl->table_col_sep, strlen(tmpl->table_col_sep), 0);
         ci_membuf_write(subgroups_data->body, buf, sz, 0);
     }
@@ -778,13 +794,13 @@ static void print_running_servers_statistics(struct info_req_data *info_data)
 
     /*Children pids*/
     tmp_membuf = ci_membuf_new_sized(4096);
-    assert(ci_membuf_set_flag(tmp_membuf,  CI_MEMBUF_NULL_TERMINATED) != 0);
+    ci_membuf_set_flag(tmp_membuf, CI_MEMBUF_NULL_TERMINATED);
     for (i = 0; i < info_data->childs; i++) {
         sz = snprintf(buf, sizeof(buf), "%d ", info_data->child_pids[i]);
         ci_membuf_write(tmp_membuf, buf, sz, 0);
     }
     sz = snprintf(buf, sizeof(buf), tmpl->simple_table_item_str, "Children pids", ci_membuf_raw(tmp_membuf));
-    ci_membuf_write(info_data->body, buf, sz < sizeof(buf) ? sz : sizeof(buf), 0);
+    ci_membuf_write(info_data->body, buf, sz < sizeof(buf) ? sz : sizeof(buf) - 1, 0);
 
     /*Closing children pids*/
     ci_membuf_truncate(tmp_membuf, 0);
@@ -793,29 +809,31 @@ static void print_running_servers_statistics(struct info_req_data *info_data)
         ci_membuf_write(tmp_membuf, buf, sz, 0);
     }
     sz = snprintf(buf, sizeof(buf), tmpl->simple_table_item_str, "Closing Children pids", ci_membuf_raw(tmp_membuf));
-    ci_membuf_write(info_data->body, buf, sz < sizeof(buf) ? sz : sizeof(buf), 0);
+    ci_membuf_write(info_data->body, buf, sz < sizeof(buf) ? sz : sizeof(buf) - 1, 0);
 
     /*Print inter-process semaphores*/
     /*TODO: add mechanism to list all created interprocess semaphores not only the following two*/
     ci_membuf_truncate(tmp_membuf, 0);
     sz = accept_mutex.scheme->proc_mutex_print_info(&accept_mutex, buf, sizeof(buf));
-    ci_membuf_write(tmp_membuf, buf, sz < sizeof(buf) ? sz : sizeof(buf), 0);
+    ci_membuf_write(tmp_membuf, buf, sz < sizeof(buf) ? sz : sizeof(buf) - 1, 0);
     ci_membuf_write(tmp_membuf, tmpl->sep, strlen(tmpl->sep), 0);
 
     sz = accept_mutex.scheme->proc_mutex_print_info(&childs_queue->queue_mtx, buf, sizeof(buf));
-    ci_membuf_write(tmp_membuf, buf, sz < sizeof(buf) ? sz : sizeof(buf), 0);
+    ci_membuf_write(tmp_membuf, buf, sz < sizeof(buf) ? sz : sizeof(buf) - 1, 0);
     sz = snprintf(buf, sizeof(buf), tmpl->simple_table_item_str, "Semaphores in use", ci_membuf_raw(tmp_membuf));
-    ci_membuf_write(info_data->body, buf, sz < sizeof(buf) ? sz : sizeof(buf), 0);
+    ci_membuf_write(info_data->body, buf, sz < sizeof(buf) ? sz : sizeof(buf) - 1, 0);
 
     /*Shared mem info*/
     /*Add mechanism to list all allocated shared mem-blocks*/
     ci_membuf_truncate(tmp_membuf, 0);
     if (childs_queue->shmid.scheme) {
         sz = childs_queue->shmid.scheme->shared_mem_print_info(&childs_queue->shmid, buf, sizeof(buf));
-        ci_membuf_write(tmp_membuf, buf, sz < sizeof(buf) ? sz : sizeof(buf), 0);
+        ci_membuf_write(tmp_membuf, buf, sz < sizeof(buf) ? sz : sizeof(buf) - 1, 0);
     }
     sz = snprintf(buf, sizeof(buf), tmpl->simple_table_item_str, "Shared mem-blocks in use", ci_membuf_raw(tmp_membuf));
-    ci_membuf_write(info_data->body,buf, sz, 0);
+    if (sz >= sizeof(buf))
+        sz = sizeof(buf) - 1;
+    ci_membuf_write(info_data->body, buf, sz, 0);
 
     ci_membuf_write(info_data->body, tmpl->simple_table_end, strlen(tmpl->simple_table_end), 0);
     ci_membuf_free(tmp_membuf);
@@ -1400,19 +1418,27 @@ static int build_info_web_service(ci_request_t *req)
     bytes = snprintf(buf, sizeof(buf),
                      "<H2>Build information</H2>\n"
                      "c-icap version: %s<BR>\n", VERSION);
+    if (bytes >= sizeof(buf))
+        bytes = sizeof(buf) - 1;
     ci_membuf_write(body, buf, bytes, 0);
     bytes = snprintf(buf, sizeof(buf),
                      "Configure script options: %s<BR>\n",
                      C_ICAP_CONFIGURE_OPTIONS);
+    if (bytes >= sizeof(buf))
+        bytes = sizeof(buf) - 1;
     ci_membuf_write(body, buf, bytes, 0);
     bytes = snprintf(buf, sizeof(buf),
                      "Configured for host: %s<BR>\n",
                      C_ICAP_CONFIG_HOST_TYPE);
+    if (bytes >= sizeof(buf))
+        bytes = sizeof(buf) - 1;
     ci_membuf_write(body, buf, bytes, 0);
     bytes = snprintf(buf, sizeof(buf), "<H2> autoconf.h options </H2>\n<PRE>\n");
     ci_membuf_write(body, buf, bytes, 0);
     for (i = 0; _CI_CONF_AUTOCONF[i].n != NULL; i++) {
         bytes = snprintf(buf, sizeof(buf), "#define %s %s\n", _CI_CONF_AUTOCONF[i].n, _CI_CONF_AUTOCONF[i].v);
+        if (bytes >= sizeof(buf))
+            bytes = sizeof(buf) - 1;
         ci_membuf_write(body, buf, bytes, 0);
     }
     ci_membuf_write(body, "</PRE>\n", 7, 0);
@@ -1420,6 +1446,8 @@ static int build_info_web_service(ci_request_t *req)
     ci_membuf_write(body, buf, bytes, 0);
     for (i = 0; _CI_CONF_C_ICAP_CONF[i].n != NULL; i++) {
         bytes = snprintf(buf, sizeof(buf), "#define %s %s\n", _CI_CONF_C_ICAP_CONF[i].n, _CI_CONF_C_ICAP_CONF[i].v);
+        if (bytes >= sizeof(buf))
+            bytes = sizeof(buf) - 1;
         ci_membuf_write(body, buf, bytes, 0);
     }
     ci_membuf_write(body, "</PRE>\n", 7, 0);
@@ -1526,7 +1554,7 @@ static struct info_time_stats_snapshot *take_snapshot(time_t curr_time)
     }
     snapshot->snapshots++;
 
-    if ((minsnapshot->when % 60) != minute) {
+    if (minsnapshot->when / 60 != minute) {
         memset(minsnapshot, 0, sizeof(struct info_time_stats_snapshot));
         minsnapshot->when = curr_time;
         minsnapshot->when_max = curr_time;
