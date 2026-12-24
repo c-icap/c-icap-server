@@ -438,6 +438,8 @@ static int server_reconfigure()
         start_child();
     }
 
+    execute_commands_no_lock(CI_CMD_MONITOR_START);
+
     /*
        When all childs exits release the old shared mem block....
      */
